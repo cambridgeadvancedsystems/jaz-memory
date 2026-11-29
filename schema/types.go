@@ -264,6 +264,20 @@ type DreamRun struct {
 	FinishedAt       *time.Time `json:"finished_at,omitempty"`
 }
 
+type RollbackConflict struct {
+	Path            string `json:"path"`
+	ExpectedVersion string `json:"expected_version"`
+	CurrentVersion  string `json:"current_version,omitempty"`
+	Reason          string `json:"reason"`
+}
+
+type RollbackResult struct {
+	DreamRunID        string             `json:"dream_run_id"`
+	RevertedPages     int                `json:"reverted_pages"`
+	AlreadyRolledBack bool               `json:"already_rolled_back,omitempty"`
+	Conflicts         []RollbackConflict `json:"conflicts,omitempty"`
+}
+
 type ConflictError struct {
 	Current Page
 }

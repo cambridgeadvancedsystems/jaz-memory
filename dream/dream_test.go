@@ -136,9 +136,9 @@ func TestDreamConsolidationAndFullRollback(t *testing.T) {
 	}
 
 	// Roll back entire dream run atomically and verify restoration + queue re-opening.
-	reverted, err := st.RollbackDreamRun(ctx, sc.OrgID, run.ID, "u-1")
-	if err != nil || reverted < 3 {
-		t.Fatalf("rollback dream run failed: reverted=%d err=%v", reverted, err)
+	res, err := st.RollbackDreamRun(ctx, sc.OrgID, run.ID, "u-1")
+	if err != nil || res.RevertedPages < 3 || len(res.Conflicts) != 0 || res.AlreadyRolledBack || res.DreamRunID != run.ID {
+		t.Fatalf("rollback dream run failed: result=%+v err=%v", res, err)
 	}
 	projAfter, err := st.GetPage(ctx, sc, "projects/core", false)
 	if err != nil || strings.Contains(projAfter.BodyMD, "Decided to launch on Postgres") {
