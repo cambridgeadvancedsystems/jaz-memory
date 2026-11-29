@@ -151,7 +151,7 @@ func (s *Store) StartDreamRun(ctx context.Context, scope schema.Scope, triggerKi
 	return run, nil
 }
 
-func (s *Store) FinishDreamRun(ctx context.Context, orgID, runID, status string, sourcesProcessed, pagesChanged int, runSlug, reviewSlug string, warnings []string) error {
+func (s *Store) FinishDreamRun(ctx context.Context, orgID, runID, status, model string, sourcesProcessed, pagesChanged int, runSlug, reviewSlug string, warnings []string) error {
 	if status == "" {
 		status = "completed"
 	}
@@ -162,15 +162,43 @@ func (s *Store) FinishDreamRun(ctx context.Context, orgID, runID, status string,
 	_, err = s.pool.Exec(ctx, `
 		UPDATE memory_dream_runs
 		SET status = $3,
-			sources_processed = $4,
-			pages_changed = $5,
-			run_slug = $6,
-			review_slug = $7,
-			warnings_jsonb = $8,
+			model = CASE WHEN $4 <> '' THEN $4 ELSE model END,
+			sources_processed = $5,
+			pages_changed = $6,
+			run_slug = $7,
+			review_slug = $8,
+			warnings_jsonb = $9,
 			finished_at = now()
 		WHERE id = $1 AND org_id = $2
-	`, runID, orgID, status, sourcesProcessed, pagesChanged, runSlug, reviewSlug, wJSON)
+	`, runID, orgID, status, strings.TrimSpace(model), sourcesProcessed, pagesChanged, runSlug, reviewSlug, wJSON)
 	return err
+}
+
+func (s *Store) GetDreamRun(ctx context.Context, orgID, runID string) (schema.DreamRun, error) {
+	var (
+		r         schema.DreamRun
+		scopeType string
+		scopeID   string
+		rawWarn   []byte
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, scope_type, scope_id, trigger_kind, status, model, sources_processed, pages_changed,
+			run_slug, review_slug, warnings_jsonb, started_at, finished_at
+		FROM memory_dream_runs
+		WHERE id = $1 AND org_id = $2
+	`, runID, orgID).Scan(
+		&r.ID, &scopeType, &scopeID, &r.TriggerKind, &r.Status, &r.Model, &r.SourcesProcessed, &r.PagesChanged,
+		&r.RunSlug, &r.ReviewSlug, &rawWarn, &r.StartedAt, &r.FinishedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return schema.DreamRun{}, schema.ErrNotFound
+	}
+	if err != nil {
+		return schema.DreamRun{}, err
+	}
+	r.Scope = schema.Scope{OrgID: orgID, ScopeType: schema.ScopeType(scopeType), ScopeID: scopeID}
+	_ = json.Unmarshal(rawWarn, &r.Warnings)
+	return r, nil
 }
 
 func (s *Store) ListDreamRuns(ctx context.Context, scope schema.Scope, limit int) ([]schema.DreamRun, error) {

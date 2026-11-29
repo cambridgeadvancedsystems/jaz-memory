@@ -138,7 +138,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (schema.DreamRun, err
 		}
 		finCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = r.Store.FinishDreamRun(finCtx, opts.Scope.OrgID, run.ID, finalStatus, len(completedSlugs), pagesChanged, runSlug, reviewSlug, warnings)
+		_ = r.Store.FinishDreamRun(finCtx, opts.Scope.OrgID, run.ID, finalStatus, modelUsed, len(completedSlugs), pagesChanged, runSlug, reviewSlug, warnings)
 	}()
 
 	items, err := r.Store.LeasePendingSources(ctx, opts.Scope, run.ID, batchLimit, leaseTTL)
@@ -168,8 +168,8 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (schema.DreamRun, err
 		sources = append(sources, p)
 	}
 
-	longTerm := loadOptionalBody(ctx, r.Store, opts.Scope, schema.SlugLongTerm)
-	shortTerm := loadOptionalBody(ctx, r.Store, opts.Scope, schema.SlugShortTerm)
+	longTerm, longVer := loadOptionalPage(ctx, r.Store, opts.Scope, schema.SlugLongTerm)
+	shortTerm, shortVer := loadOptionalPage(ctx, r.Store, opts.Scope, schema.SlugShortTerm)
 	canonical, err := r.Store.ListPages(ctx, schema.ListOptions{
 		Scopes: []schema.Scope{opts.Scope},
 		Limit:  250,
@@ -191,17 +191,18 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (schema.DreamRun, err
 	}
 	modelUsed = model
 
-	// 1. Apply horizon updates (LONG_TERM allowed for dream; SHORT_TERM CAS + ceiling enforced).
+	// 1. Apply horizon updates with optimistic CAS so live concurrent edits are never clobbered.
 	if strings.TrimSpace(plan.LongTerm) != "" && strings.TrimSpace(plan.LongTerm) != strings.TrimSpace(longTerm) {
 		if _, werr := r.Store.WritePage(ctx, schema.WriteRequest{
-			Scope:         opts.Scope,
-			Slug:          schema.SlugLongTerm,
-			Content:       plan.LongTerm,
-			ChangeSource:  "dream",
-			DreamRunID:    run.ID,
-			ActorUserID:   "dream",
-			Summary:       "dream long-term promotion",
-			AllowLongTerm: true,
+			Scope:           opts.Scope,
+			Slug:            schema.SlugLongTerm,
+			Content:         plan.LongTerm,
+			ExpectedVersion: longVer,
+			ChangeSource:    "dream",
+			DreamRunID:      run.ID,
+			ActorUserID:     "dream",
+			Summary:         "dream long-term promotion",
+			AllowLongTerm:   true,
 		}); werr != nil {
 			warnings = append(warnings, "LONG_TERM update skipped: "+werr.Error())
 		} else {
@@ -210,13 +211,14 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (schema.DreamRun, err
 	}
 	if strings.TrimSpace(plan.ShortTerm) != "" && strings.TrimSpace(plan.ShortTerm) != strings.TrimSpace(shortTerm) {
 		if _, werr := r.Store.WritePage(ctx, schema.WriteRequest{
-			Scope:        opts.Scope,
-			Slug:         schema.SlugShortTerm,
-			Content:      plan.ShortTerm,
-			ChangeSource: "dream",
-			DreamRunID:   run.ID,
-			ActorUserID:  "dream",
-			Summary:      "dream short-term pruning",
+			Scope:           opts.Scope,
+			Slug:            schema.SlugShortTerm,
+			Content:         plan.ShortTerm,
+			ExpectedVersion: shortVer,
+			ChangeSource:    "dream",
+			DreamRunID:      run.ID,
+			ActorUserID:     "dream",
+			Summary:         "dream short-term pruning",
 		}); werr != nil {
 			warnings = append(warnings, "SHORT_TERM update skipped: "+werr.Error())
 		} else {
@@ -261,7 +263,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (schema.DreamRun, err
 	}
 
 	// 5. Write dream run & optional review pages.
-	suffix := fmt.Sprintf("%s-%s", day.UTC().Format("2006-01-02-1504"), run.ID[len(run.ID)-6:])
+	suffix := fmt.Sprintf("%s-%s", day.UTC().Format("2006-01-02-1504"), shortID(run.ID))
 	runSlug = "dreams/runs/" + suffix
 	if _, err := r.Store.WritePage(ctx, schema.WriteRequest{
 		Scope:        opts.Scope,
@@ -363,12 +365,19 @@ func (r *Runner) applyPromotionWithRetry(ctx context.Context, scope schema.Scope
 	return false, "version conflict after retries"
 }
 
-func loadOptionalBody(ctx context.Context, store *pgstore.Store, scope schema.Scope, slug string) string {
+func loadOptionalPage(ctx context.Context, store *pgstore.Store, scope schema.Scope, slug string) (body, version string) {
 	p, err := store.GetPage(ctx, scope, slug, false)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return p.BodyMD
+	return p.BodyMD, p.Version
+}
+
+func shortID(id string) string {
+	if len(id) <= 6 {
+		return id
+	}
+	return id[len(id)-6:]
 }
 
 func startLeaseHeartbeat(ctx context.Context, interval time.Duration, fn func()) func() {

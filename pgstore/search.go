@@ -4,12 +4,11 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
-	"unicode"
 
 	"github.com/cambridgeadvancedsystems/jaz-memory/markdown"
 	"github.com/cambridgeadvancedsystems/jaz-memory/schema"
@@ -30,53 +29,11 @@ type rawCandidate struct {
 	supersededBy     string
 }
 
-type relationalQuery struct {
-	kind      string // fanout | between
-	seed      string
-	left      string
-	right     string
-	linkTypes []string
-	direction string // in | out | both
-}
-
-type relationalPattern struct {
-	re        *regexp.Regexp
-	linkTypes []string
-	direction string
-}
-
-var (
-	betweenPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)^\s*what\s+connects\s+(.+?)\s+and\s+(.+?)\s*\??\s*$`),
-		regexp.MustCompile(`(?i)^\s*how\s+(?:is|are)\s+(.+?)\s+connected\s+to\s+(.+?)\s*\??\s*$`),
-	}
-	fanoutPatterns = []relationalPattern{
-		{regexp.MustCompile(`(?i)^\s*who\s+(?:has\s+)?(?:invested|invests)\s+in\s+(.+?)\s*\??\s*$`), []string{"invested_in"}, "in"},
-		{regexp.MustCompile(`(?i)^\s*who\s+(?:works|worked)\s+(?:at|for)\s+(.+?)\s*\??\s*$`), []string{"works_at"}, "in"},
-		{regexp.MustCompile(`(?i)^\s*who\s+(?:is|was)\s+(?:the\s+)?(?:director|head|ceo|cto)\s+of\s+(.+?)\s*\??\s*$`), []string{"works_at"}, "in"},
-		{regexp.MustCompile(`(?i)^\s*who\s+(?:founded|started|co-founded|cofounded)\s+(.+?)\s*\??\s*$`), []string{"founder_of"}, "in"},
-		{regexp.MustCompile(`(?i)^\s*who\s+(?:advises|advised|is\s+(?:an\s+)?advisor\s+to)\s+(.+?)\s*\??\s*$`), []string{"advises"}, "in"},
-		{regexp.MustCompile(`(?i)^\s*who\s+(?:owns|maintains)\s+(.+?)\s*\??\s*$`), []string{"owns"}, "in"},
-		{regexp.MustCompile(`(?i)^\s*what\s+blocks\s+(.+?)\s*\??\s*$`), []string{"blocks"}, "in"},
-		{regexp.MustCompile(`(?i)^\s*where\s+(?:does|did)\s+(.+?)\s+(?:work|works|worked)\s*\??\s*$`), []string{"works_at"}, "out"},
-		{regexp.MustCompile(`(?i)^\s*who\s+(?:are|is)\s+(.+?)'?s\s+friends\s*\??\s*$`), []string{"friend"}, "both"},
-		{regexp.MustCompile(`(?i)^\s*who\s+(?:is|are)\s+friends\s+with\s+(.+?)\s*\??\s*$`), []string{"friend"}, "both"},
-		{regexp.MustCompile(`(?i)^\s*who\s+(?:works|worked)\s+with\s+(.+?)\s*\??\s*$`), []string{"works_with"}, "both"},
-	}
-	stopWords = map[string]bool{
-		"a": true, "an": true, "and": true, "are": true, "at": true, "did": true,
-		"do": true, "does": true, "for": true, "from": true, "how": true, "in": true,
-		"is": true, "me": true, "my": true, "of": true, "on": true, "or": true,
-		"tell": true, "the": true, "to": true, "was": true, "what": true, "when": true,
-		"where": true, "which": true, "who": true, "why": true, "with": true, "about": true,
-	}
-)
-
 // Search executes 4-signal parallel Reciprocal Rank Fusion (RRF) retrieval:
-// (1) weighted Unicode lexical tsvector + trigram fallback,
+// (1) bi-temporal relational fanout/between queries,
 // (2) title/alias exact & trigram lookup,
-// (3) temporal window / point-in-time filtering,
-// (4) bi-temporal relational + 1-2 hop graph expansion.
+// (3) weighted Unicode lexical tsvector + temporal filter + trigram fallback,
+// (4) 1-hop (and optional deep 2-hop) bi-temporal graph expansion.
 func (s *Store) Search(ctx context.Context, opts schema.SearchOptions) (schema.SearchResponse, error) {
 	start := time.Now()
 	query := strings.TrimSpace(opts.Query)
@@ -98,27 +55,42 @@ func (s *Store) Search(ctx context.Context, opts schema.SearchOptions) (schema.S
 	}
 	poolLimit := min(max(limit*4, 20), 100)
 
-	var all []rawCandidate
+	// Run independent retrieval arms (A: relational, B: alias, C: lexical) in parallel.
+	armCtx, cancelArms := context.WithCancel(ctx)
+	defer cancelArms()
 
-	// Arm A: Relational bi-temporal query (fanout / between).
-	relHits, err := s.searchRelational(ctx, opts, poolLimit)
-	if err != nil {
-		return schema.SearchResponse{}, err
+	var (
+		relHits   []rawCandidate
+		aliasHits []rawCandidate
+		lexHits   []rawCandidate
+		firstErr  error
+		errOnce   sync.Once
+		wg        sync.WaitGroup
+	)
+	runArm := func(fn func() ([]rawCandidate, error), dst *[]rawCandidate) {
+		defer wg.Done()
+		hits, err := fn()
+		if err != nil {
+			errOnce.Do(func() {
+				firstErr = err
+				cancelArms()
+			})
+			return
+		}
+		*dst = hits
 	}
+	wg.Add(3)
+	go runArm(func() ([]rawCandidate, error) { return s.searchRelational(armCtx, opts, poolLimit) }, &relHits)
+	go runArm(func() ([]rawCandidate, error) { return s.searchTitleAlias(armCtx, opts, poolLimit) }, &aliasHits)
+	go runArm(func() ([]rawCandidate, error) { return s.searchLexical(armCtx, opts, poolLimit) }, &lexHits)
+	wg.Wait()
+	if firstErr != nil {
+		return schema.SearchResponse{}, firstErr
+	}
+
+	all := make([]rawCandidate, 0, len(relHits)+len(aliasHits)+len(lexHits))
 	all = append(all, relHits...)
-
-	// Arm B: Title / alias exact + trigram match.
-	aliasHits, err := s.searchTitleAlias(ctx, opts, poolLimit)
-	if err != nil {
-		return schema.SearchResponse{}, err
-	}
 	all = append(all, aliasHits...)
-
-	// Arm C: Weighted Unicode full-text + temporal filter + trigram fallback.
-	lexHits, err := s.searchLexical(ctx, opts, poolLimit)
-	if err != nil {
-		return schema.SearchResponse{}, err
-	}
 	all = append(all, lexHits...)
 
 	// Arm D: 1-hop (and optional deep 2-hop) bi-temporal graph expansion from top seeds.
@@ -170,7 +142,6 @@ func (s *Store) Search(ctx context.Context, opts schema.SearchOptions) (schema.S
 		fused = fused[:limit]
 	}
 
-	// Mark open contradictions on returned pages in one batch query.
 	if err := s.attachContradictions(ctx, fused); err != nil {
 		return schema.SearchResponse{}, err
 	}
@@ -205,11 +176,7 @@ func (s *Store) searchLexical(ctx context.Context, opts schema.SearchOptions, li
 		conds = append(conds, fmt.Sprintf("c.source_occurred_at <= $%d", len(args)))
 	}
 
-	// Try AND-semantics websearch first, then OR-semantics over significant tokens,
-	// then trigram similarity fallback for CJK / short code tokens / punctuation.
-	argsAll := append(slices.Clone(args), opts.Query, limit)
 	qIdx := len(args) + 1
-
 	runTSQ := func(tsqExpr string, qArgs []any, qParam int) ([]rawCandidate, error) {
 		sql := fmt.Sprintf(`
 			WITH q AS (SELECT %s AS tsq)
@@ -239,6 +206,7 @@ func (s *Store) searchLexical(ctx context.Context, opts schema.SearchOptions, li
 		return scanCandidates(rows, "lexical", 1.2)
 	}
 
+	argsAll := append(slices.Clone(args), opts.Query, limit)
 	tsqAll := fmt.Sprintf("(websearch_to_tsquery('simple', $%d) || websearch_to_tsquery('english', $%d))", qIdx, qIdx)
 	hits, err := runTSQ(tsqAll, argsAll, qIdx)
 	if err != nil {
@@ -257,14 +225,12 @@ func (s *Store) searchLexical(ctx context.Context, opts schema.SearchOptions, li
 		if err != nil {
 			return nil, err
 		}
-		hits = append(hits, orHits...)
-		if len(hits) > 0 {
-			return hits, nil
+		if len(orHits) > 0 {
+			return orHits, nil
 		}
 	}
 
 	// Trigram fallback handles non-space-delimited Unicode (e.g. CJK), invoice codes, and typos.
-	// Query memory_chunks.body directly so PostgreSQL uses idx_mem_chunks_trgm (GIN gin_trgm_ops).
 	trgmArgs := append(slices.Clone(args), opts.Query, "%"+opts.Query+"%", limit)
 	trgmSQL := fmt.Sprintf(`
 		SELECT org_id, scope_type, scope_id, slug, lane, title, snippet, score, source_occurred_at, updated_at, superseded_by
@@ -287,11 +253,7 @@ func (s *Store) searchLexical(ctx context.Context, opts schema.SearchOptions, li
 		return nil, err
 	}
 	defer rows.Close()
-	trgmHits, err := scanCandidates(rows, "trigram", 0.9)
-	if err != nil {
-		return nil, err
-	}
-	return append(hits, trgmHits...), nil
+	return scanCandidates(rows, "trigram", 0.9)
 }
 
 func (s *Store) searchTitleAlias(ctx context.Context, opts schema.SearchOptions, limit int) ([]rawCandidate, error) {
@@ -306,19 +268,13 @@ func (s *Store) searchTitleAlias(ctx context.Context, opts schema.SearchOptions,
 	fullIdx := len(args) - 1
 	limIdx := len(args)
 
-	// Fast B-tree exact / phrase-term lookup on idx_mem_aliases_norm.
 	exactSQL := fmt.Sprintf(`
 		SELECT org_id, scope_type, scope_id, slug, lane, title, snippet, score, source_occurred_at, updated_at, superseded_by
 		FROM (
 			SELECT DISTINCT ON (p.org_id, p.scope_type, p.scope_id, p.slug)
 				p.org_id, p.scope_type, p.scope_id, p.slug, p.lane, p.title,
 				COALESCE(LEFT(c.body, 600), p.title) AS snippet,
-				MAX(
-					CASE
-						WHEN a.normalized_alias = $%d THEN 2.0
-						ELSE 1.5
-					END
-				) AS score,
+				MAX(CASE WHEN a.normalized_alias = $%d THEN 2.0 ELSE 1.5 END) AS score,
 				p.source_occurred_at, p.updated_at, p.superseded_by
 			FROM memory_aliases a
 			JOIN memory_pages p ON p.id = a.page_id AND p.deleted_at IS NULL
@@ -343,7 +299,6 @@ func (s *Store) searchTitleAlias(ctx context.Context, opts schema.SearchOptions,
 		return hits, nil
 	}
 
-	// Fuzzy trigram alias lookup only for short entity-like queries when exact match is sparse.
 	trgmScope, trgmArgs := buildScopeFilter("a", opts.Scopes, 1)
 	trgmArgs = append(trgmArgs, normFull, limit)
 	fIdx := len(trgmArgs) - 1
@@ -382,19 +337,14 @@ func (s *Store) searchRelational(ctx context.Context, opts schema.SearchOptions,
 	if rq.kind == "" {
 		return nil, nil
 	}
-	temporalFilter, tArgs := buildTemporalEdgeFilter("l", opts.PointInTime, 1)
 	if rq.kind == "fanout" {
 		seedScope, seedSlug, err := s.resolveEntity(ctx, opts.Scopes, rq.seed)
 		if err != nil || seedSlug == "" {
 			return nil, err
 		}
-		args := append([]any{seedScope.OrgID, string(seedScope.ScopeType), seedScope.ScopeID, rq.linkTypes, seedSlug}, tArgs...)
-		// Re-index temporal parameter if present.
-		tClause := "l.valid_until IS NULL"
-		if opts.PointInTime != nil {
-			tClause = fmt.Sprintf("(l.valid_from IS NULL OR l.valid_from <= $%d) AND (l.valid_until IS NULL OR l.valid_until > $%d)", len(args), len(args))
-		}
-		_ = temporalFilter
+		args := []any{seedScope.OrgID, string(seedScope.ScopeType), seedScope.ScopeID, rq.linkTypes, seedSlug}
+		tClause, tArgs := buildTemporalEdgeFilter("l", opts.PointInTime, len(args)+1)
+		args = append(args, tArgs...)
 		args = append(args, limit)
 		limIdx := len(args)
 
@@ -452,7 +402,6 @@ func (s *Store) searchRelational(ctx context.Context, opts schema.SearchOptions,
 		return scanCandidates(rows, "relationship", 3.5)
 	}
 
-	// "what connects A and B"
 	leftScope, leftSlug, err := s.resolveEntity(ctx, opts.Scopes, rq.left)
 	if err != nil || leftSlug == "" {
 		return nil, err
@@ -462,11 +411,8 @@ func (s *Store) searchRelational(ctx context.Context, opts schema.SearchOptions,
 		return nil, err
 	}
 	args := []any{leftScope.OrgID, string(leftScope.ScopeType), leftScope.ScopeID, leftSlug, rightSlug}
-	tClause := "l.valid_until IS NULL"
-	if opts.PointInTime != nil {
-		args = append(args, opts.PointInTime.UTC())
-		tClause = fmt.Sprintf("(l.valid_from IS NULL OR l.valid_from <= $%d) AND (l.valid_until IS NULL OR l.valid_until > $%d)", len(args), len(args))
-	}
+	tClause, tArgs := buildTemporalEdgeFilter("l", opts.PointInTime, len(args)+1)
+	args = append(args, tArgs...)
 	args = append(args, limit)
 	limIdx := len(args)
 
@@ -520,7 +466,6 @@ func (s *Store) expandGraph(ctx context.Context, seeds []seedKey, pointInTime *t
 	if len(seeds) == 0 {
 		return nil, nil
 	}
-	// Group seeds by scope so graph traversal never crosses ACL boundaries.
 	byScope := map[schema.Scope][]string{}
 	for _, sd := range seeds {
 		byScope[sd.scope] = append(byScope[sd.scope], sd.slug)
@@ -528,11 +473,8 @@ func (s *Store) expandGraph(ctx context.Context, seeds []seedKey, pointInTime *t
 	var out []rawCandidate
 	for sc, slugs := range byScope {
 		args := []any{sc.OrgID, string(sc.ScopeType), sc.ScopeID, slugs}
-		tClause := "l.valid_until IS NULL"
-		if pointInTime != nil {
-			args = append(args, pointInTime.UTC())
-			tClause = fmt.Sprintf("(l.valid_from IS NULL OR l.valid_from <= $%d) AND (l.valid_until IS NULL OR l.valid_until > $%d)", len(args), len(args))
-		}
+		tClause, tArgs := buildTemporalEdgeFilter("l", pointInTime, len(args)+1)
+		args = append(args, tArgs...)
 		args = append(args, limit)
 		limIdx := len(args)
 
@@ -661,90 +603,12 @@ func (s *Store) attachContradictions(ctx context.Context, hits []schema.SearchHi
 	return nil
 }
 
-// Grep provides fast 0-pod literal/regex search across scoped pages using pg_trgm
-// GIN indexes + text_pattern_ops slug prefixes, returning file paths and line numbers.
-func (s *Store) Grep(ctx context.Context, opts schema.GrepOptions) ([]schema.GrepMatch, error) {
-	pattern := strings.TrimSpace(opts.Pattern)
-	if pattern == "" || len(opts.Scopes) == 0 {
-		return nil, nil
-	}
-	re, err := regexp.Compile("(?i)" + pattern)
-	if err != nil {
-		return nil, fmt.Errorf("invalid grep pattern: %w", err)
-	}
-	limit := opts.Limit
-	if limit <= 0 || limit > 100 {
-		limit = 25
-	}
-	scopeClause, args := buildScopeFilter("c", opts.Scopes, 1)
-	conds := []string{scopeClause}
-	if !opts.IncludeNoise {
-		conds = append(conds, "NOT c.is_noise")
-	}
-	if prefix := strings.TrimSpace(opts.Prefix); prefix != "" {
-		clean := strings.ToLower(strings.Trim(strings.ReplaceAll(prefix, "\\", "/"), "/"))
-		args = append(args, clean+"%")
-		conds = append(conds, fmt.Sprintf("c.slug LIKE $%d", len(args)))
-	}
-	args = append(args, pattern, limit*4, limit)
-	patIdx := len(args) - 2
-	candIdx := len(args) - 1
-	limIdx := len(args)
-
-	query := fmt.Sprintf(`
-		WITH matched AS (
-			SELECT DISTINCT c.page_id
-			FROM memory_chunks c
-			WHERE %s AND c.body ~* $%d
-			LIMIT $%d
-		)
-		SELECT p.org_id, p.scope_type, p.scope_id, p.slug, p.title, p.body_md
-		FROM matched m
-		JOIN memory_pages p ON p.id = m.page_id AND p.deleted_at IS NULL
-		ORDER BY p.updated_at DESC, p.slug ASC
-		LIMIT $%d
-	`, strings.Join(conds, " AND "), patIdx, candIdx, limIdx)
-
-	rows, err := s.pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []schema.GrepMatch
-	for rows.Next() {
-		var sc schema.Scope
-		var st, slug, title, bodyMD string
-		if err := rows.Scan(&sc.OrgID, &st, &sc.ScopeID, &slug, &title, &bodyMD); err != nil {
-			return nil, err
-		}
-		sc.ScopeType = schema.ScopeType(st)
-		var lines []schema.GrepLine
-		for i, line := range strings.Split(bodyMD, "\n") {
-			if re.MatchString(line) {
-				trimmed := strings.TrimRight(line, "\r")
-				if len(trimmed) > 300 {
-					trimmed = trimmed[:300] + "..."
-				}
-				lines = append(lines, schema.GrepLine{LineNumber: i + 1, Text: trimmed})
-				if len(lines) >= 12 {
-					break
-				}
-			}
-		}
-		if len(lines) > 0 {
-			out = append(out, schema.GrepMatch{Scope: sc, Slug: slug, Title: title, Lines: lines})
-		}
-	}
-	return out, rows.Err()
-}
-
 func fuseRRF(candidates []rawCandidate, now time.Time) []schema.SearchHit {
 	const rrfK = 60.0
 	type acc struct {
-		hit      schema.SearchHit
-		vias     map[string]bool
-		armBest  map[string]float64
+		hit     schema.SearchHit
+		vias    map[string]bool
+		armBest map[string]float64
 	}
 	byKey := map[string]*acc{}
 	for _, c := range candidates {
@@ -846,8 +710,6 @@ func classifyEvidence(hits []schema.SearchHit, query string) (schema.EvidenceStr
 		return schema.EvidenceNone, true
 	}
 	top := hits[0]
-	// If the top hit only came from graph expansion or has very weak lexical overlap,
-	// verify at least one meaningful query token appears or a relationship matched.
 	if slices.Contains(top.Via, "relationship") || slices.Contains(top.Via, "alias") {
 		return schema.EvidenceStrong, false
 	}
@@ -894,116 +756,4 @@ func scanCandidates(rows interface {
 		rank++
 	}
 	return out, rows.Err()
-}
-
-func buildScopeFilter(alias string, scopes []schema.Scope, startIdx int) (string, []any) {
-	var parts []string
-	var args []any
-	idx := startIdx
-	for _, sc := range scopes {
-		parts = append(parts, fmt.Sprintf("(%s.org_id = $%d AND %s.scope_type = $%d AND %s.scope_id = $%d)", alias, idx, alias, idx+1, alias, idx+2))
-		args = append(args, sc.OrgID, string(sc.ScopeType), sc.ScopeID)
-		idx += 3
-	}
-	return "(" + strings.Join(parts, " OR ") + ")", args
-}
-
-func buildTemporalEdgeFilter(alias string, pointInTime *time.Time, idx int) (string, []any) {
-	if pointInTime == nil {
-		return alias + ".valid_until IS NULL", nil
-	}
-	u := pointInTime.UTC()
-	return fmt.Sprintf("(%s.valid_from IS NULL OR %s.valid_from <= $%d) AND (%s.valid_until IS NULL OR %s.valid_until > $%d)", alias, alias, idx, alias, alias, idx), []any{u}
-}
-
-func unicodeTokens(query string) []string {
-	var out []string
-	var cur strings.Builder
-	seen := map[string]bool{}
-	flush := func() {
-		if cur.Len() == 0 {
-			return
-		}
-		tok := strings.ToLower(cur.String())
-		cur.Reset()
-		if len([]rune(tok)) < 2 || stopWords[tok] || seen[tok] {
-			return
-		}
-		seen[tok] = true
-		out = append(out, tok)
-	}
-	for _, r := range query {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
-			cur.WriteRune(r)
-		} else {
-			flush()
-		}
-	}
-	flush()
-	if len(out) > 24 {
-		out = out[:24]
-	}
-	return out
-}
-
-func aliasSearchTerms(query string) []string {
-	full := markdown.NormalizeAlias(query)
-	tokens := unicodeTokens(query)
-	seen := map[string]bool{}
-	var terms []string
-	add := func(t string) {
-		t = markdown.NormalizeAlias(t)
-		if t == "" || seen[t] {
-			return
-		}
-		seen[t] = true
-		terms = append(terms, t)
-	}
-	add(full)
-	for _, t := range tokens {
-		add(t)
-	}
-	// Also include adjacent bigrams so "Alice Smith" matches even inside longer queries.
-	for i := 0; i+1 < len(tokens); i++ {
-		add(tokens[i] + " " + tokens[i+1])
-	}
-	if len(terms) > 16 {
-		terms = terms[:16]
-	}
-	return terms
-}
-
-func parseRelationalQuery(query string) relationalQuery {
-	query = strings.TrimSpace(query)
-	for _, re := range betweenPatterns {
-		if m := re.FindStringSubmatch(query); len(m) == 3 {
-			return relationalQuery{
-				kind:  "between",
-				left:  cleanEntityPhrase(m[1]),
-				right: cleanEntityPhrase(m[2]),
-			}
-		}
-	}
-	for _, p := range fanoutPatterns {
-		if m := p.re.FindStringSubmatch(query); len(m) == 2 {
-			return relationalQuery{
-				kind:      "fanout",
-				seed:      cleanEntityPhrase(m[1]),
-				linkTypes: p.linkTypes,
-				direction: p.direction,
-			}
-		}
-	}
-	return relationalQuery{}
-}
-
-func cleanEntityPhrase(s string) string {
-	s = strings.TrimSpace(s)
-	s = strings.Trim(s, " \t\r\n?.!,;:\"'`")
-	for _, prefix := range []string{"the ", "a ", "an "} {
-		if strings.HasPrefix(strings.ToLower(s), prefix) && len(s) > len(prefix) {
-			return strings.TrimSpace(s[len(prefix):])
-		}
-	}
-	return s
 }

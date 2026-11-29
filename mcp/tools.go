@@ -168,12 +168,24 @@ func (d *Dispatcher) handleSearch(ctx context.Context, actor ActorContext, rawAr
 	if err != nil {
 		return nil, err
 	}
+	after, err := parseOptionalTime("after", in.After)
+	if err != nil {
+		return nil, err
+	}
+	before, err := parseOptionalTime("before", in.Before)
+	if err != nil {
+		return nil, err
+	}
+	pit, err := parseOptionalTime("point_in_time", in.PointInTime)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := d.Store.Search(ctx, schema.SearchOptions{
 		Scopes:       scopes,
 		Query:        in.Query,
-		After:        parseOptionalTime(in.After),
-		Before:       parseOptionalTime(in.Before),
-		PointInTime:  parseOptionalTime(in.PointInTime),
+		After:        after,
+		Before:       before,
+		PointInTime:  pit,
 		Limit:        in.Limit,
 		Deep:         in.Deep,
 		IncludeNoise: in.IncludeNoise,
@@ -299,7 +311,11 @@ func (d *Dispatcher) handleList(ctx context.Context, actor ActorContext, rawArgs
 		Limit      int    `json:"limit"`
 		Offset     int    `json:"offset"`
 	}
-	_ = json.Unmarshal(rawArgs, &in)
+	if len(strings.TrimSpace(string(rawArgs))) > 0 && strings.TrimSpace(string(rawArgs)) != "null" {
+		if err := json.Unmarshal(rawArgs, &in); err != nil {
+			return nil, fmt.Errorf("invalid memory_list arguments: %w", err)
+		}
+	}
 	var scopeFilter []string
 	if strings.TrimSpace(in.Scope) != "" {
 		scopeFilter = []string{in.Scope}
@@ -420,7 +436,9 @@ func (d *Dispatcher) handleAppendDaily(ctx context.Context, actor ActorContext, 
 	if actor.Timezone != nil {
 		day = time.Now().In(actor.Timezone)
 	}
-	if parsed := parseOptionalTime(in.Date); parsed != nil {
+	if parsed, err := parseOptionalTime("date", in.Date); err != nil {
+		return nil, err
+	} else if parsed != nil {
 		day = *parsed
 	}
 	return d.Store.AppendDaily(ctx, schema.AppendDailyRequest{
@@ -492,16 +510,16 @@ func prioritizeDefaultScope(scopes []schema.Scope, def schema.Scope) []schema.Sc
 	return out
 }
 
-func parseOptionalTime(raw string) *time.Time {
+func parseOptionalTime(field, raw string) (*time.Time, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return nil
+		return nil, nil
 	}
 	for _, layout := range []string{time.RFC3339, "2006-01-02"} {
 		if parsed, err := time.Parse(layout, s); err == nil {
 			u := parsed.UTC()
-			return &u
+			return &u, nil
 		}
 	}
-	return nil
+	return nil, fmt.Errorf("invalid %s date %q: expected RFC3339 or YYYY-MM-DD", field, raw)
 }
