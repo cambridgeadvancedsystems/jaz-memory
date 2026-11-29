@@ -244,7 +244,7 @@ func (s *Store) searchLexical(ctx context.Context, opts schema.SearchOptions, li
 	if err != nil {
 		return nil, err
 	}
-	if len(hits) >= min(limit, 3) {
+	if len(hits) > 0 {
 		return hits, nil
 	}
 
@@ -264,6 +264,7 @@ func (s *Store) searchLexical(ctx context.Context, opts schema.SearchOptions, li
 	}
 
 	// Trigram fallback handles non-space-delimited Unicode (e.g. CJK), invoice codes, and typos.
+	// Query memory_chunks.body directly so PostgreSQL uses idx_mem_chunks_trgm (GIN gin_trgm_ops).
 	trgmArgs := append(slices.Clone(args), opts.Query, "%"+opts.Query+"%", limit)
 	trgmSQL := fmt.Sprintf(`
 		SELECT org_id, scope_type, scope_id, slug, lane, title, snippet, score, source_occurred_at, updated_at, superseded_by
@@ -271,16 +272,16 @@ func (s *Store) searchLexical(ctx context.Context, opts schema.SearchOptions, li
 			SELECT DISTINCT ON (c.org_id, c.scope_type, c.scope_id, c.slug)
 				c.org_id, c.scope_type, c.scope_id, c.slug, c.lane, c.title,
 				LEFT(c.body, 600) AS snippet,
-				GREATEST(similarity(c.body, $%d), similarity(c.title, $%d)) AS score,
+				similarity(c.body, $%d) AS score,
 				p.source_occurred_at, p.updated_at, p.superseded_by
 			FROM memory_chunks c
 			JOIN memory_pages p ON p.id = c.page_id AND p.deleted_at IS NULL
-			WHERE %s AND (c.body ILIKE $%d OR c.title ILIKE $%d)
+			WHERE %s AND c.body ILIKE $%d
 			ORDER BY c.org_id, c.scope_type, c.scope_id, c.slug, score DESC
 		) best
 		ORDER BY score DESC, slug ASC
 		LIMIT $%d
-	`, qIdx, qIdx, strings.Join(conds, " AND "), qIdx+1, qIdx+1, qIdx+2)
+	`, qIdx, strings.Join(conds, " AND "), qIdx+1, qIdx+2)
 	rows, err := s.pool.Query(ctx, trgmSQL, trgmArgs...)
 	if err != nil {
 		return nil, err
@@ -298,13 +299,15 @@ func (s *Store) searchTitleAlias(ctx context.Context, opts schema.SearchOptions,
 	if len(terms) == 0 {
 		return nil, nil
 	}
+	normFull := markdown.NormalizeAlias(opts.Query)
 	scopeClause, args := buildScopeFilter("a", opts.Scopes, 1)
-	args = append(args, terms, markdown.NormalizeAlias(opts.Query), limit)
+	args = append(args, terms, normFull, limit)
 	termsIdx := len(args) - 2
 	fullIdx := len(args) - 1
 	limIdx := len(args)
 
-	sql := fmt.Sprintf(`
+	// Fast B-tree exact / phrase-term lookup on idx_mem_aliases_norm.
+	exactSQL := fmt.Sprintf(`
 		SELECT org_id, scope_type, scope_id, slug, lane, title, snippet, score, source_occurred_at, updated_at, superseded_by
 		FROM (
 			SELECT DISTINCT ON (p.org_id, p.scope_type, p.scope_id, p.slug)
@@ -313,31 +316,65 @@ func (s *Store) searchTitleAlias(ctx context.Context, opts schema.SearchOptions,
 				MAX(
 					CASE
 						WHEN a.normalized_alias = $%d THEN 2.0
-						WHEN a.normalized_alias = ANY($%d) THEN 1.5
-						ELSE similarity(a.normalized_alias, $%d)
+						ELSE 1.5
 					END
 				) AS score,
 				p.source_occurred_at, p.updated_at, p.superseded_by
 			FROM memory_aliases a
 			JOIN memory_pages p ON p.id = a.page_id AND p.deleted_at IS NULL
 			LEFT JOIN memory_chunks c ON c.page_id = p.id AND c.chunk_index = 0
-			WHERE %s AND (
-				a.normalized_alias = $%d OR
-				a.normalized_alias = ANY($%d) OR
-				a.normalized_alias %% $%d
-			)
+			WHERE %s AND (a.normalized_alias = $%d OR a.normalized_alias = ANY($%d))
 			GROUP BY p.org_id, p.scope_type, p.scope_id, p.slug, p.lane, p.title, c.body, p.source_occurred_at, p.updated_at, p.superseded_by
 		) ranked
 		ORDER BY score DESC, slug ASC
 		LIMIT $%d
-	`, fullIdx, termsIdx, fullIdx, scopeClause, fullIdx, termsIdx, fullIdx, limIdx)
+	`, fullIdx, scopeClause, fullIdx, termsIdx, limIdx)
 
-	rows, err := s.pool.Query(ctx, sql, args...)
+	rows, err := s.pool.Query(ctx, exactSQL, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	return scanCandidates(rows, "alias", 1.35)
+	hits, err := scanCandidates(rows, "alias", 1.35)
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if len(hits) >= 3 || len(normFull) > 48 || len(strings.Fields(normFull)) > 4 {
+		return hits, nil
+	}
+
+	// Fuzzy trigram alias lookup only for short entity-like queries when exact match is sparse.
+	trgmScope, trgmArgs := buildScopeFilter("a", opts.Scopes, 1)
+	trgmArgs = append(trgmArgs, normFull, limit)
+	fIdx := len(trgmArgs) - 1
+	lIdx := len(trgmArgs)
+	trgmSQL := fmt.Sprintf(`
+		SELECT org_id, scope_type, scope_id, slug, lane, title, snippet, score, source_occurred_at, updated_at, superseded_by
+		FROM (
+			SELECT DISTINCT ON (p.org_id, p.scope_type, p.scope_id, p.slug)
+				p.org_id, p.scope_type, p.scope_id, p.slug, p.lane, p.title,
+				COALESCE(LEFT(c.body, 600), p.title) AS snippet,
+				MAX(similarity(a.normalized_alias, $%d)) AS score,
+				p.source_occurred_at, p.updated_at, p.superseded_by
+			FROM memory_aliases a
+			JOIN memory_pages p ON p.id = a.page_id AND p.deleted_at IS NULL
+			LEFT JOIN memory_chunks c ON c.page_id = p.id AND c.chunk_index = 0
+			WHERE %s AND a.normalized_alias %% $%d
+			GROUP BY p.org_id, p.scope_type, p.scope_id, p.slug, p.lane, p.title, c.body, p.source_occurred_at, p.updated_at, p.superseded_by
+		) ranked
+		ORDER BY score DESC, slug ASC
+		LIMIT $%d
+	`, fIdx, trgmScope, fIdx, lIdx)
+	tRows, err := s.pool.Query(ctx, trgmSQL, trgmArgs...)
+	if err != nil {
+		return nil, err
+	}
+	trgmHits, err := scanCandidates(tRows, "alias", 1.1)
+	tRows.Close()
+	if err != nil {
+		return nil, err
+	}
+	return append(hits, trgmHits...), nil
 }
 
 func (s *Store) searchRelational(ctx context.Context, opts schema.SearchOptions, limit int) ([]rawCandidate, error) {
@@ -639,30 +676,34 @@ func (s *Store) Grep(ctx context.Context, opts schema.GrepOptions) ([]schema.Gre
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}
-	scopeClause, args := buildScopeFilter("p", opts.Scopes, 1)
-	conds := []string{"p.deleted_at IS NULL", scopeClause}
+	scopeClause, args := buildScopeFilter("c", opts.Scopes, 1)
+	conds := []string{scopeClause}
+	if !opts.IncludeNoise {
+		conds = append(conds, "NOT c.is_noise")
+	}
 	if prefix := strings.TrimSpace(opts.Prefix); prefix != "" {
 		clean := strings.ToLower(strings.Trim(strings.ReplaceAll(prefix, "\\", "/"), "/"))
 		args = append(args, clean+"%")
-		conds = append(conds, fmt.Sprintf("p.slug LIKE $%d", len(args)))
+		conds = append(conds, fmt.Sprintf("c.slug LIKE $%d", len(args)))
 	}
-	if !opts.IncludeNoise {
-		conds = append(conds, "NOT EXISTS (SELECT 1 FROM memory_chunks nc WHERE nc.page_id = p.id AND nc.chunk_index = 0 AND nc.is_noise)")
-	}
-	args = append(args, pattern, limit)
-	patIdx := len(args) - 1
+	args = append(args, pattern, limit*4, limit)
+	patIdx := len(args) - 2
+	candIdx := len(args) - 1
 	limIdx := len(args)
 
 	query := fmt.Sprintf(`
-		SELECT p.org_id, p.scope_type, p.scope_id, p.slug, p.title, p.body_md
-		FROM memory_pages p
-		WHERE %s AND EXISTS (
-			SELECT 1 FROM memory_chunks c
-			WHERE c.page_id = p.id AND c.body ~* $%d
+		WITH matched AS (
+			SELECT DISTINCT c.page_id
+			FROM memory_chunks c
+			WHERE %s AND c.body ~* $%d
+			LIMIT $%d
 		)
+		SELECT p.org_id, p.scope_type, p.scope_id, p.slug, p.title, p.body_md
+		FROM matched m
+		JOIN memory_pages p ON p.id = m.page_id AND p.deleted_at IS NULL
 		ORDER BY p.updated_at DESC, p.slug ASC
 		LIMIT $%d
-	`, strings.Join(conds, " AND "), patIdx, limIdx)
+	`, strings.Join(conds, " AND "), patIdx, candIdx, limIdx)
 
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {

@@ -80,6 +80,7 @@ func RunTier1ScaleBenchmark(ctx context.Context, store *pgstore.Store, scope sch
 	if err != nil {
 		return BenchmarkReport{}, err
 	}
+	_ = store.Analyze(ctx)
 
 	cases := buildTier1Cases()
 	var (

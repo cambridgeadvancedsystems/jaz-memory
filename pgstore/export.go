@@ -154,6 +154,9 @@ func (s *Store) ImportTarZst(ctx context.Context, scope schema.Scope, r io.Reade
 		}
 		report.Imported++
 	}
+	if report.Imported > 0 {
+		_ = s.Analyze(ctx)
+	}
 	return report, nil
 }
 
@@ -214,5 +217,14 @@ func (s *Store) ImportDir(ctx context.Context, scope schema.Scope, rootDir, acto
 		report.Imported++
 		return nil
 	})
+	if err == nil && report.Imported > 0 {
+		_ = s.Analyze(ctx)
+	}
 	return report, err
+}
+
+// Analyze updates PostgreSQL planner statistics after bulk imports so GIN and B-tree indexes are chosen immediately.
+func (s *Store) Analyze(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx, `ANALYZE memory_pages, memory_chunks, memory_aliases, memory_links`)
+	return err
 }

@@ -345,18 +345,20 @@ func indexPageTx(ctx context.Context, tx pgx.Tx, page schema.Page, parsed markdo
 			}
 		}
 
-		for _, alias := range parsed.Aliases {
-			norm := markdown.NormalizeAlias(alias)
-			if norm == "" {
-				continue
-			}
-			_, err := tx.Exec(ctx, `
-				INSERT INTO memory_aliases (page_id, org_id, scope_type, scope_id, slug, alias, normalized_alias)
-				VALUES ($1, $2, $3, $4, $5, $6, $7)
-				ON CONFLICT (page_id, normalized_alias) DO NOTHING
-			`, page.ID, page.Scope.OrgID, string(page.Scope.ScopeType), page.Scope.ScopeID, page.Slug, alias, norm)
-			if err != nil {
-				return err
+		if !isNoise && page.Lane != "source" {
+			for _, alias := range parsed.Aliases {
+				norm := markdown.NormalizeAlias(alias)
+				if norm == "" {
+					continue
+				}
+				_, err := tx.Exec(ctx, `
+					INSERT INTO memory_aliases (page_id, org_id, scope_type, scope_id, slug, alias, normalized_alias)
+					VALUES ($1, $2, $3, $4, $5, $6, $7)
+					ON CONFLICT (page_id, normalized_alias) DO NOTHING
+				`, page.ID, page.Scope.OrgID, string(page.Scope.ScopeType), page.Scope.ScopeID, page.Slug, alias, norm)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -481,13 +483,17 @@ func repairUnresolvedTargetingTx(ctx context.Context, tx pgx.Tx, scope schema.Sc
 		context    string
 	}
 	var list []repaired
+	seenPages := map[int64]bool{}
 	for rows.Next() {
 		var r repaired
 		if err := rows.Scan(&r.fromPageID, &r.fromSlug, &r.context); err != nil {
 			rows.Close()
 			return err
 		}
-		list = append(list, r)
+		if !seenPages[r.fromPageID] {
+			seenPages[r.fromPageID] = true
+			list = append(list, r)
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -497,15 +503,66 @@ func repairUnresolvedTargetingTx(ctx context.Context, tx pgx.Tx, scope schema.Sc
 		if r.fromSlug == slug {
 			continue
 		}
-		_, err := tx.Exec(ctx, `
-			INSERT INTO memory_links (
-				org_id, scope_type, scope_id, from_page_id, from_slug, to_slug,
-				link_type, link_source, epistemic_kind, confidence, context
-			) VALUES ($1, $2, $3, $4, $5, $6, 'reference', 'explicit', 'fact', 1.0, $7)
-			ON CONFLICT DO NOTHING
-		`, scope.OrgID, string(scope.ScopeType), scope.ScopeID, r.fromPageID, r.fromSlug, slug, r.context)
-		if err != nil {
+		var bodyMD string
+		if err := tx.QueryRow(ctx, `SELECT body_md FROM memory_pages WHERE id = $1 AND deleted_at IS NULL`, r.fromPageID).Scan(&bodyMD); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
 			return err
+		}
+		parsed := markdown.Parse(r.fromSlug, bodyMD)
+		repairedAny := false
+		for _, link := range parsed.Links {
+			resolved, _, err := resolveLinkTargetTx(ctx, tx, scope, link.TargetSlug)
+			if err != nil {
+				return err
+			}
+			if resolved != slug {
+				continue
+			}
+			ep := link.EpistemicKind
+			if ep == "" {
+				ep = schema.EpistemicFact
+			}
+			conf := link.Confidence
+			if conf <= 0 {
+				conf = 1.0
+			}
+			_, err = tx.Exec(ctx, `
+				INSERT INTO memory_links (
+					org_id, scope_type, scope_id, from_page_id, from_slug, to_slug,
+					link_type, link_source, epistemic_kind, confidence,
+					valid_from, valid_until, display, context
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+				ON CONFLICT (from_page_id, to_slug, link_type, link_source, COALESCE(valid_from, '0001-01-01 00:00:00+00'::timestamptz))
+				DO UPDATE SET
+					valid_until = EXCLUDED.valid_until,
+					epistemic_kind = EXCLUDED.epistemic_kind,
+					confidence = EXCLUDED.confidence,
+					display = EXCLUDED.display,
+					context = EXCLUDED.context
+			`,
+				scope.OrgID, string(scope.ScopeType), scope.ScopeID,
+				r.fromPageID, r.fromSlug, slug,
+				link.LinkType, link.LinkSource, string(ep), conf,
+				link.ValidFrom, link.ValidUntil, link.Display, link.Context,
+			)
+			if err != nil {
+				return err
+			}
+			repairedAny = true
+		}
+		if !repairedAny {
+			_, err := tx.Exec(ctx, `
+				INSERT INTO memory_links (
+					org_id, scope_type, scope_id, from_page_id, from_slug, to_slug,
+					link_type, link_source, epistemic_kind, confidence, context
+				) VALUES ($1, $2, $3, $4, $5, $6, 'reference', 'explicit', 'fact', 1.0, $7)
+				ON CONFLICT DO NOTHING
+			`, scope.OrgID, string(scope.ScopeType), scope.ScopeID, r.fromPageID, r.fromSlug, slug, r.context)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return nil
